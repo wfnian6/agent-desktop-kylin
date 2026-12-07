@@ -1,0 +1,94 @@
+
+name: Build agent-desktop for Kylin ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+
+    steps:
+      - name: Build with glibc 2.31
+        shell: bash
+        run: |
+          docker run --rm -i \
+            -v "$PWD:/out" \
+            ubuntu:20.04 bash -se <<'EOF'
+
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          apt-get update
+
+          apt-get install -y \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            pkg-config \
+            xz-utils \
+            binutils \
+            file
+
+          uname -m
+          ldd --version
+
+          curl --proto '=https' --tlsv1.2 \
+            -sSf https://sh.rustup.rs | \
+            sh -s -- -y \
+            --default-toolchain 1.89.0
+
+          source "$HOME/.cargo/env"
+
+          git clone --depth 1 --branch v1.4.0 \
+            https://github.com/vercel-labs/agent-desktop.git \
+            /tmp/agent-desktop
+
+          cd /tmp/agent-desktop
+
+          cargo build --locked --release \
+            -p agent-desktop
+
+          cargo build --locked --release \
+            -p agent-desktop-linux --bins
+
+          for BIN in agent-desktop \
+            agent-desktop-linux-clipboard-owner
+          do
+            file "target/release/$BIN"
+
+            bash scripts/check-elf-glibc-floor.sh \
+              "target/release/$BIN" 2.31
+
+            ldd "target/release/$BIN"
+          done
+
+          ./target/release/agent-desktop version
+
+          tar -czf \
+            /out/agent-desktop-v1.4.0-aarch64-glibc2.31.tar.gz \
+            -C target/release \
+            agent-desktop \
+            agent-desktop-linux-clipboard-owner
+
+          cd /out
+
+          sha256sum \
+            agent-desktop-v1.4.0-aarch64-glibc2.31.tar.gz \
+            > checksums.txt
+
+          EOF
+
+      - name: Upload installation package
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-desktop-kylin-arm64
+          path: |
+            agent-desktop-v1.4.0-aarch64-glibc2.31.tar.gz
+            checksums.txt
+          if-no-files-found: error
