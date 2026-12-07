@@ -1,4 +1,4 @@
-name: Build agent-desktop v1.4.0 for Kylin ARM64 (AT-SPI compat v2)
+name: Build agent-desktop Kylin ARM64 (AT-SPI compat v3)
 
 on:
   workflow_dispatch:
@@ -11,86 +11,32 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
-      - name: Patch, test and build on glibc 2.31
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Check scripts before starting Docker
         shell: bash
         run: |
-          docker run --rm -i -v "$PWD:/out" ubuntu:20.04 bash -se <<'BUILD_EOF'
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y ca-certificates curl git build-essential pkg-config xz-utils binutils file python3
-          test "$(uname -m)" = aarch64
-          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.31'
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.89.0
-          source "$HOME/.cargo/env"
-          git clone --depth 1 --branch v1.4.0 https://github.com/vercel-labs/agent-desktop.git /tmp/agent-desktop
-          cd /tmp/agent-desktop
-          test "$(git rev-parse HEAD)" = 43d839c169979447d3f2773193fc99e41ee7fcde
-          git rev-parse HEAD > /out/upstream-commit.txt
-          python3 - <<'PATCH_PY'
-          from pathlib import Path
-          import re
+          bash -n kylin-build/build.sh
+          python3 -m py_compile kylin-build/patch_atspi.py
+          git log -1 --oneline
 
-          p = Path('crates/linux/src/tree/properties/interface_reads.rs')
-          s = p.read_text()
-          start = s.index('async fn action_name(')
-          end = s.index('#[cfg(test)]', start)
-          original = s[start:end]
-          if original.count('"GetActions"') != 1 or 'pub(in crate::tree) async fn read_actions(' not in original:
-              raise SystemExit('Unexpected upstream source; review before patching')
-          replacement = r'''async fn action_name(
-              connection: &Connection,
-              element: &AtspiElement,
-              index: i32,
-              liveness: Liveness,
-          ) -> Result<Field<String>, AdapterError> {
-              let reply = call(connection, element, ACTION_INTERFACE, "GetName", &(index,)).await;
-              field(deserialize::<String>(reply), liveness)
-          }
+      - name: Patch, test and compile on glibc 2.31
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/kylin-out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/kylin-build:/build:ro" \
+            -v "$RUNNER_TEMP/kylin-out:/out" \
+            ubuntu:20.04 bash /build/build.sh
 
-          // Legacy ATK bridges can abort the target on the bulk action query.
-          // Never issue that query, even as a fallback. Preserve native indices.
-          pub(in crate::tree) async fn read_actions(
-              connection: &Connection,
-              element: &AtspiElement,
-              interfaces: &Field<Vec<String>>,
-              liveness: Liveness,
-          ) -> Result<Field<Vec<String>>, AdapterError> {
-              if let Some(skipped) = skipped_without(interfaces, ACTION_INTERFACE) {
-                  return Ok(skipped);
-              }
-              let reply = call(
-                  connection,
-                  element,
-                  crate::system::PROPERTIES_INTERFACE,
-                  "Get",
-                  &(ACTION_INTERFACE, "NActions"),
-              )
-              .await;
-              let count = match field(
-                  deserialize::<zbus::zvariant::OwnedValue>(reply),
-                  liveness,
-              )? {
-                  Field::Present(value) => match value.downcast_ref::<i32>() {
-                      Ok(n) if (0..=1024).contains(&n) => n,
-                      Ok(n) => return Ok(Field::Failed(format!("Invalid action count: {n}"))),
-                      Err(e) => return Ok(Field::Failed(e.to_string())),
-                  },
-                  Field::Absent => return Ok(Field::Failed("Action count absent".to_owned())),
-                  Field::Failed(detail) => return Ok(Field::Failed(detail)),
-              };
-              let names = collect_bounded(
-                  ACTION_NAMES_IN_FLIGHT,
-                  (0..count).map(|i| action_name(connection, element, i, liveness)),
-              )
-              .await;
-              finish_action_names(names)
-          }
-
-          fn finish_action_names(
-              reads: Vec<Result<Field<String>, AdapterError>>,
-          ) -> Result<Field<Vec<String>>, AdapterError> {
-              // Propagate transport/object loss before returning any field failure.
-              let fields = reads.into_iter().collect::<Result<Vec<_>, _>>()?;
-              let mut names = Vec::with_capacity(fields.len());
-              for (index, read) in fields.into_iter().enumerate() {
+      - name: Upload installation package and patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-desktop-kylin-arm64-atspi-compat
+          path: |
+            ${{ runner.temp }}/kylin-out/agent-desktop-v1.4.0-aarch64-glibc2.31-atspi-compat.tar.gz
+            ${{ runner.temp }}/kylin-out/checksums.txt
+            ${{ runner.temp }}/kylin-out/upstream-commit.txt
+            ${{ runner.temp }}/kylin-out/atspi-compat.patch
+          if-no-files-found: error
